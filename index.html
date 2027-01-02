@@ -232,7 +232,7 @@ if(SHEET)fetch(SHEET,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text
   document.querySelector('header').before(b);
  }
  // Override checkout: WhatsApp handoff or a local-only private request.
- window.send=function(){
+ window.send=async function(){
   if(closed){$('msg').textContent='The restaurant is closed right now. Please call us.';return}
   const v=i=>$(i).value.trim();
   if(!Object.keys(cart).length||!v('nm')||v('ph').replace(/\D/g,'').length<10||!v('ad')){
@@ -247,9 +247,15 @@ if(SHEET)fetch(SHEET,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text
    $('msg').innerHTML='<p>WhatsApp will open. Press Send. Restaurant confirmation is still required.</p><a class="btn" target="_blank" rel="noopener" href="https://wa.me/923348489836?text='+encodeURIComponent(msg)+'">Open WhatsApp</a>';
    return;
   }
-  orders.push(order);write(KEY,orders);
-  $('msg').innerHTML='<p><b>Local test request created: '+id+'</b></p><p>This request is stored only in this browser. It has NOT been sent to the restaurant. A live private order app needs a shared backend and dispatch integration.</p><p>Payment is not collected here. Pay on delivery/at restaurant unless a real payment gateway is connected.</p>';
-  cart={};bar();refreshAdmin();
+  const items=Object.entries(cart).map(([key,quantity])=>{const parts=key.split('|');return {name:parts[0],size:parts.slice(1).join('|'),quantity};});
+  const payload={customer_name:order.customer,customer_phone:order.phone,order_type:order.mode==='Dine-in'?'dine_in':'delivery',delivery_address:order.mode==='Dine-in'?null:order.address,table_number:order.mode==='Dine-in'?order.address:null,customer_notes:order.notes,items};
+  const db=window.sanaDb;
+  if(!db){$('msg').textContent='Database connection is unavailable. Please try WhatsApp or call the restaurant.';return;}
+  $('msg').textContent='Submitting your order securely…';
+  const {data,error}=await db.functions.invoke('place-order',{body:payload});
+  if(error||!data?.success){$('msg').textContent=data?.error||error?.message||'Order could not be saved. Please try again or use WhatsApp.';return;}
+  $('msg').innerHTML='<p><b>Order placed successfully! SANA order #'+data.order_number+'</b></p><p>Your order has been saved in the SANA database. The restaurant will contact you to confirm availability and delivery charges. Payment: Cash on delivery / pay at restaurant.</p>';
+  cart={};bar();
  };
 })();
 </script>
@@ -270,7 +276,7 @@ if(SHEET)fetch(SHEET,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text
  const $id=id=>document.getElementById(id);
  const panel=$id('sanaAdmin');
  if(!panel || !window.supabase){console.error('Supabase client did not load');return;}
- const db=window.supabase.createClient(PROJECT_URL,PUBLISHABLE_KEY);
+ const db=window.supabase.createClient(PROJECT_URL,PUBLISHABLE_KEY); window.sanaDb=db;
  let signedInUser=null, remoteCategories=[];
  const login=$id('adminLogin');
  login.innerHTML=`
@@ -403,21 +409,36 @@ if(SHEET)fetch(SHEET,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text
  });
  async function loadOrders(){
    const host=$id('adminOrders');host.innerHTML='';
-   const {data:orders,error}=await db.from('orders').select('*').order('created_at',{ascending:false}).limit(100);
+   const [{data:orders,error},{data:riders,riderError}]=await Promise.all([
+     db.from('orders').select('*').order('created_at',{ascending:false}).limit(100),
+     db.from('profiles').select('id,full_name,phone').eq('role','rider').order('full_name')
+   ]);
    if(error){host.textContent='Could not load orders: '+error.message;return;}
-   if(!orders?.length){host.textContent='No live orders in the database yet. Customer checkout still needs a secure order-submission function.';return;}
-   orders.forEach(o=>{
+   if(!orders?.length){host.textContent='No live orders yet. Customer checkout is connected to the secure place-order function.';return;}
+   const riderList=riders||[];
+   if(!riderList.length){const note=document.createElement('p');note.className='warn';note.textContent='No rider accounts found yet. Create/sign up each rider in Supabase Authentication and set that profile role to rider before assigning deliveries.';host.append(note);}
+   for(const o of orders){
      const card=document.createElement('div');card.className='order';
      const h=document.createElement('b');h.textContent='Order #'+o.order_number+' · '+o.order_status;card.append(h);
      const p=document.createElement('p');p.textContent=o.customer_name+' · '+o.customer_phone+' · Rs '+o.total;card.append(p);
      const a=document.createElement('p');a.textContent=o.delivery_address||o.table_number||o.order_type;card.append(a);
+     const riderLabel=document.createElement('label');riderLabel.textContent='Assign rider';card.append(riderLabel);
+     const riderSel=document.createElement('select');
+     const none=document.createElement('option');none.value='';none.textContent='Not assigned';riderSel.append(none);
+     riderList.forEach(r=>{const op=document.createElement('option');op.value=r.id;op.textContent=(r.full_name||'Rider')+(r.phone?' · '+r.phone:'');riderSel.append(op)});
+     riderSel.value=o.assigned_rider||'';
+     riderSel.addEventListener('change',async()=>{
+       const {error}=await db.from('orders').update({assigned_rider:riderSel.value||null}).eq('id',o.id);
+       if(error){say('Rider assignment failed: '+error.message,'bad');riderSel.value=o.assigned_rider||'';}
+       else{o.assigned_rider=riderSel.value||null;say('Rider assignment saved.');}
+     });card.append(riderSel);
      const sel=document.createElement('select');
      ['placed','accepted','preparing','ready','out_for_delivery','delivered','cancelled'].forEach(st=>{const op=document.createElement('option');op.value=st;op.textContent=st.replaceAll('_',' ');sel.append(op)});
      sel.value=o.order_status;sel.addEventListener('change',async()=>{
        const {error}=await db.from('orders').update({order_status:sel.value}).eq('id',o.id);
        if(error){say('Status update failed: '+error.message,'bad');sel.value=o.order_status;}else{o.order_status=sel.value;say('Order status updated.');}
      });card.append(sel);host.append(card);
-   });
+   }
  }
  // Public menu sync: no customer data is exposed.
  db.from('categories').select('*').order('sort_order').then(({data,error})=>{
